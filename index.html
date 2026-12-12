@@ -145,6 +145,7 @@ textarea.input{min-height:78px;resize:vertical}
 .pill.ready{background:var(--leaf-soft);color:var(--leaf-deep);border:1px solid color-mix(in srgb,var(--leaf) 30%,transparent)}
 .pill.preorder{background:var(--gold-soft);color:var(--gold-text);border:1px solid color-mix(in srgb,var(--gold) 40%,transparent)}
 .pill.habis{background:var(--surface-2);color:var(--muted);border:1px solid var(--line)}
+.pill.bad{background:var(--danger-soft);color:var(--danger);border:1px solid color-mix(in srgb,var(--danger) 30%,transparent)}
 .card-b{display:flex;flex-direction:column;gap:10px;padding:16px;flex:1}
 .cat{font-size:.68rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
 .card h3{font-size:1.4rem;line-height:1.15}
@@ -313,7 +314,73 @@ var db = {
   cart: readKey('cart', []),
   logo: readKey('logo', null)
 };
-function save(k){ return writeKey(k, db[k]); }
+function save(k){ var ok = writeKey(k, db[k]); if(k === 'products' || k === 'settings' || k === 'logo') pushRemote(); return ok; }
+
+/* ---------- Sinkron ke server (/api/store). Jika server tidak ada, aplikasi tetap jalan dalam mode lokal. ---------- */
+var net = {online:false, initialized:false, pin:null, sync:'', syncBad:false};
+function api(body){
+  var opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {cache:'no-store'};
+  return fetch('/api/store', opt).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(j){ j = j || {}; j.status = r.status; return j; });
+  });
+}
+function withTimeout(p, ms){ return Promise.race([p, new Promise(function(_, rej){ setTimeout(function(){ rej(new Error('timeout')); }, ms); })]); }
+function setSync(txt, bad){
+  net.sync = txt; net.syncBad = !!bad;
+  var b = $('#syncBadge'); if(b){ b.textContent = txt; b.className = 'pill ' + (bad ? 'bad' : 'ready'); }
+}
+function syncBadgeHTML(){
+  var txt = net.sync || (net.online ? 'Tersambung ke database' : 'Mode lokal: data hanya di browser ini');
+  var cls = net.syncBad ? 'bad' : (net.online ? 'ready' : 'preorder');
+  return '<span class="pill ' + cls + '" id="syncBadge" role="status">' + esc(txt) + '</span>';
+}
+var syncTimer = null;
+function pushRemote(now){
+  if(!net.online || !net.pin) return;
+  clearTimeout(syncTimer);
+  setSync('Menyimpan…');
+  syncTimer = setTimeout(function(){
+    api({action:'save', pin:net.pin, products:db.products, settings:db.settings, logo:db.logo || null}).then(function(j){
+      if(j.ok){ net.initialized = true; setSync('Tersimpan di server ' + new Date().toLocaleTimeString('id-ID', {hour:'2-digit', minute:'2-digit'})); }
+      else { setSync('Gagal menyimpan', true); toast('Gagal menyimpan ke server: ' + (j.error || 'coba lagi')); }
+    }).catch(function(){ setSync('Gagal menyimpan', true); toast('Tidak bisa terhubung ke server.'); });
+  }, now ? 0 : 500);
+}
+function applyRemote(j){
+  if(Array.isArray(j.products)) db.products = j.products;
+  if(j.settings) db.settings = Object.assign({}, DEFAULT_SETTINGS, j.settings, {pin:db.settings.pin});
+  db.logo = j.logo || null;
+}
+function sendOrder(order){
+  if(!net.online) return;
+  try{ fetch('/api/store', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'order', order:order}), keepalive:true}).catch(function(){}); }catch(e){}
+}
+function orderList(){ return net.online ? (ui.remoteOrders || []) : db.orders; }
+function loadOrders(){
+  if(!net.online || !net.pin) return Promise.resolve();
+  return api({action:'orders', pin:net.pin}).then(function(j){
+    if(j.ok){ ui.remoteOrders = j.orders; if(ui.adminOpen && ui.adminAuth) refreshAdmin(); }
+  }).catch(function(){});
+}
+function adminLogin(v){
+  var fail = function(msg){ var e = $('#pinErr'); if(e) e.textContent = msg; var i = $('#pin'); if(i){ i.value = ''; i.focus(); } };
+  if(!net.online){
+    if(v === String(db.settings.pin)){ ui.adminAuth = true; renderAdmin(); } else fail('PIN tidak cocok. Coba lagi.');
+    return;
+  }
+  var b = $('#pinForm button[type=submit]'); if(b) b.disabled = true;
+  api({action:'login', pin:v}).then(function(j){
+    if(j.ok){ net.pin = v; ui.adminAuth = true; if(!j.initialized) pushRemote(true); renderAdmin(); loadOrders(); }
+    else { if(b) b.disabled = false; fail(j.status === 401 ? 'PIN tidak cocok. Coba lagi.' : 'Server belum siap. Coba lagi sebentar.'); }
+  }).catch(function(){ if(b) b.disabled = false; fail('Tidak bisa terhubung ke server.'); });
+}
+function changePin(pv){
+  var done = function(){ var i = $('#s-pin'); if(i) i.value = ''; var e = $('#e-pin'); if(e) e.textContent = ''; toast('PIN diperbarui'); };
+  if(!net.online){ db.settings.pin = pv; save('settings'); done(); return; }
+  api({action:'setpin', pin:net.pin, newPin:pv}).then(function(j){
+    if(j.ok){ net.pin = pv; done(); } else toast('PIN gagal diubah di server.');
+  }).catch(function(){ toast('Tidak bisa terhubung ke server.'); });
+}
 
 var ui = {
   cartOpen:false, delivery:'pickup', zoneId:null, form:{name:'', phone:'', address:'', note:''},
@@ -520,8 +587,8 @@ function setQty(id, qty){
 function makeOrderId(){
   var d = new Date(), pad = function(n){ return String(n).padStart(2, '0'); };
   var day = String(d.getFullYear()).slice(2) + pad(d.getMonth() + 1) + pad(d.getDate());
-  var n = db.orders.filter(function(o){ return o.id.indexOf('MJT-' + day) === 0; }).length + 1;
-  return 'MJT-' + day + '-' + String(n).padStart(3, '0');
+  var rnd = (Math.random().toString(36) + '0000').slice(2, 6).toUpperCase();
+  return 'MJT-' + day + '-' + rnd;
 }
 function buildOrder(){
   var t = totals(), f = ui.form, errors = {};
@@ -602,9 +669,9 @@ function renderAdmin(){
   }
   var ps = db.products, ready = ps.filter(function(p){ return p.status === 'ready'; }).length;
   var val = ps.filter(function(p){ return p.status !== 'habis'; }).reduce(function(s, p){ return s + p.price * (p.stock || 0); }, 0);
-  var tabs = [['katalog', 'Katalog & Stok'], ['toko', 'Toko & Pengiriman'], ['pesanan', 'Draft Pesanan (' + db.orders.length + ')']].map(function(t){ return '<button class="tab" role="tab" data-act="tab" data-v="' + t[0] + '" aria-selected="' + (ui.tab === t[0]) + '">' + t[1] + '</button>'; }).join('');
-  el.innerHTML = '<div class="wrap"><div class="ad-top">' + brandCard('Dashboard Admin') + '<div class="chips"><button class="btn btn-ghost btn-sm" data-act="close-admin">Lihat toko</button><button class="btn btn-ghost btn-sm" data-act="lock-admin">Kunci</button></div></div>' +
-    '<div class="metrics">' + metric('Total produk', ps.length) + metric('Produk ready', ready) + metric('Estimasi nilai katalog', rp(val)) + metric('Draft pesanan', db.orders.length) + '</div>' +
+  var tabs = [['katalog', 'Katalog & Stok'], ['toko', 'Toko & Pengiriman'], ['pesanan', 'Draft Pesanan (' + orderList().length + ')']].map(function(t){ return '<button class="tab" role="tab" data-act="tab" data-v="' + t[0] + '" aria-selected="' + (ui.tab === t[0]) + '">' + t[1] + '</button>'; }).join('');
+  el.innerHTML = '<div class="wrap"><div class="ad-top">' + brandCard('Dashboard Admin') + '<div class="chips">' + syncBadgeHTML() + '<button class="btn btn-ghost btn-sm" data-act="close-admin">Lihat toko</button><button class="btn btn-ghost btn-sm" data-act="lock-admin">Kunci</button></div></div>' +
+    '<div class="metrics">' + metric('Total produk', ps.length) + metric('Produk ready', ready) + metric('Estimasi nilai katalog', rp(val)) + metric('Draft pesanan', orderList().length) + '</div>' +
     '<div class="tabs" role="tablist">' + tabs + '</div><div id="adPanel">' + adminPanel() + '</div></div>';
 }
 function adminPanel(){ return ui.tab === 'katalog' ? panelCatalog() : (ui.tab === 'toko' ? panelStore() : panelOrders()); }
@@ -639,13 +706,13 @@ function panelStore(){
       '<div class="field"><label for="logoFile">Unggah logo (PNG, JPG, atau SVG)</label><input class="input" id="logoFile" type="file" accept="image/*"></div>' +
       '<div class="chips"><button class="btn btn-sm btn-ghost" data-act="logo-reset">Pakai tanda bawaan</button></div>' +
       '<label class="opt" style="cursor:pointer"><input type="checkbox" id="s-wm" data-set="showWordmark" data-type="bool"' + (s.showWordmark ? ' checked' : '') + '><span><b>Tampilkan teks nama di samping logo</b><small>Matikan jika file logo sudah memuat tulisan MAJU JAYA TANI.</small></span></label></div>' +
-    '<div class="form-card"><h3>Keamanan</h3><div class="field"><label for="s-pin">PIN baru (4–8 angka)</label><input class="input" id="s-pin" type="password" inputmode="numeric" autocomplete="new-password"><div class="err" id="e-pin"></div></div><div><button class="btn btn-sm btn-primary" data-act="pin-save">Simpan PIN</button></div><p class="hint">PIN hanya menahan akses biasa di browser ini. Untuk keamanan penuh, hubungkan ke akun admin di database nanti.</p></div>' +
+    '<div class="form-card"><h3>Keamanan</h3><div class="field"><label for="s-pin">PIN baru (4–8 angka)</label><input class="input" id="s-pin" type="password" inputmode="numeric" autocomplete="new-password"><div class="err" id="e-pin"></div></div><div><button class="btn btn-sm btn-primary" data-act="pin-save">Simpan PIN</button></div><p class="hint">' + (net.online ? 'PIN dicek di server, jadi hanya Anda yang bisa mengubah katalog.' : 'Mode lokal: PIN hanya menahan akses biasa di browser ini.') + '</p></div>' +
     '<div class="form-card" style="margin-bottom:48px"><h3>Data contoh</h3><p class="hint">Mengembalikan katalog, tarif, dan pengaturan ke contoh awal. Draft pesanan tetap ada.</p><div class="chips">' +
       (ui.confirmReset ? '<button class="btn btn-sm btn-danger" data-act="reset-yes">Ya, kembalikan</button><button class="btn btn-sm btn-ghost" data-act="reset-no">Batal</button>' : '<button class="btn btn-sm btn-ghost" data-act="reset">Kembalikan data contoh</button>') + '</div></div>';
 }
 var ORDER_ST = {draft:'Draft', diproses:'Diproses', selesai:'Selesai', batal:'Batal'};
 function panelOrders(){
-  var list = db.orders.map(function(o){
+  var list = orderList().map(function(o){
     var d = new Date(o.createdAt), when = isNaN(d) ? '' : d.toLocaleString('id-ID', {dateStyle:'medium', timeStyle:'short'});
     var so = Object.keys(ORDER_ST).map(function(k){ return '<option value="' + k + '"' + (o.status === k ? ' selected' : '') + '>' + ORDER_ST[k] + '</option>'; }).join('');
     var items = o.items.map(function(i){ return '<li>' + esc(i.name) + ' (' + esc(i.variant) + ') · ' + num(i.qty) + ' ' + esc(i.unit) + ' · ' + rp(i.qty * i.price) + '</li>'; }).join('');
@@ -654,7 +721,7 @@ function panelOrders(){
       '<div><b>' + esc(o.customer.name) + '</b> · ' + esc(o.customer.phone) + '<div class="hint">' + (o.delivery.method === 'pickup' ? 'Ambil sendiri' : 'Diantar · ' + esc(o.delivery.zone || '')) + (o.customer.address ? ' · ' + esc(o.customer.address) : '') + '</div>' + (o.customer.note ? '<div class="hint">Catatan: ' + esc(o.customer.note) + '</div>' : '') + '</div>' +
       '<ul>' + items + '</ul><div class="ord-h"><b>Total ' + rp(o.total) + '</b><span class="chips"><select class="input" style="min-height:38px;width:auto" id="os-' + esc(o.id) + '" data-os="' + esc(o.id) + '" aria-label="Status pesanan">' + so + '</select><a class="btn btn-sm btn-ghost" href="https://wa.me/' + ph + '" target="_blank" rel="noopener noreferrer">Chat pembeli</a><button class="btn btn-sm btn-ghost" data-act="ord-del" data-id="' + esc(o.id) + '">Hapus</button></span></div></div>';
   }).join('');
-  return '<div class="panel-h"><h2>Draft pesanan</h2></div><p class="hint" style="margin-bottom:16px">Tercatat saat pembeli menekan tombol WhatsApp di perangkat ini. Rekap ini hanya terlihat di browser yang sama.</p><div class="alist">' + (list || '<p class="muted">Belum ada pesanan.</p>') + '</div>';
+  return '<div class="panel-h"><h2>Draft pesanan</h2>' + (net.online ? '<button class="btn btn-sm btn-ghost" data-act="orders-reload">Muat ulang</button>' : '') + '</div><p class="hint" style="margin-bottom:16px">' + (net.online ? 'Pesanan dari semua pembeli tercatat di sini saat mereka menekan tombol WhatsApp.' : 'Mode lokal: hanya pesanan dari browser ini.') + '</p><div class="alist">' + (list || '<p class="muted">Belum ada pesanan.</p>') + '</div>';
 }
 
 /* product modal */
@@ -701,7 +768,7 @@ document.addEventListener('click', function(e){
   if(e.target.closest('#waBtn')){
     var r = buildOrder();
     if(Object.keys(r.errors).length){ e.preventDefault(); showErrors(r.errors); return; }
-    e.target.closest('#waBtn').href = r.href; saveDraft(r.order); showErrors({}); toast('Draft pesanan tersimpan. Lanjutkan di WhatsApp.');
+    e.target.closest('#waBtn').href = r.href; saveDraft(r.order); sendOrder(r.order); showErrors({}); toast('Draft pesanan tersimpan. Lanjutkan di WhatsApp.');
     return;
   }
   var a = e.target.closest('[data-act]'); if(!a) return;
@@ -718,8 +785,8 @@ document.addEventListener('click', function(e){
     case 'rm': setQty(id, 0); break;
     case 'open-admin': ui.adminOpen = true; renderAdmin(); break;
     case 'close-admin': ui.adminOpen = false; renderAdmin(); break;
-    case 'lock-admin': ui.adminAuth = false; ui.adminOpen = false; renderAdmin(); break;
-    case 'tab': ui.tab = v; ui.confirmDel = null; ui.confirmReset = false; refreshAdmin(); break;
+    case 'lock-admin': net.pin = null; ui.remoteOrders = null; ui.adminAuth = false; ui.adminOpen = false; renderAdmin(); break;
+    case 'tab': if(v === 'pesanan') loadOrders(); ui.tab = v; ui.confirmDel = null; ui.confirmReset = false; refreshAdmin(); break;
     case 'add-product': openEdit(null); break;
     case 'edit': openEdit(id); break;
     case 'modal-close': ui.edit = null; renderModal(); break;
@@ -729,12 +796,16 @@ document.addEventListener('click', function(e){
     case 'del-yes': db.products = db.products.filter(function(p){ return p.id !== id; }); db.cart = db.cart.filter(function(c){ return c.id !== id; }); ui.confirmDel = null; save('products'); save('cart'); renderHeader(); afterCatalogChange(); toast('Produk dihapus'); break;
     case 'zone-add': db.settings.zones.push({id:uid('z'), name:'Area baru', fee:0}); save('settings'); refreshAdmin(); break;
     case 'zone-del': db.settings.zones = db.settings.zones.filter(function(z){ return z.id !== id; }); save('settings'); afterSettingsChange(); refreshAdmin(); break;
-    case 'logo-reset': db.logo = null; try{ localStorage.removeItem(KEYS.logo); }catch(x){} afterSettingsChange(); refreshAdmin(); toast('Logo bawaan dipakai'); break;
-    case 'pin-save': var pv = $('#s-pin').value.trim(); if(!/^\d{4,8}$/.test(pv)){ $('#e-pin').textContent = 'PIN harus 4–8 angka.'; break; } db.settings.pin = pv; save('settings'); $('#s-pin').value = ''; $('#e-pin').textContent = ''; toast('PIN diperbarui'); break;
+    case 'logo-reset': db.logo = null; try{ localStorage.removeItem(KEYS.logo); }catch(x){} pushRemote(); afterSettingsChange(); refreshAdmin(); toast('Logo bawaan dipakai'); break;
+    case 'pin-save': var pv = $('#s-pin').value.trim(); if(!/^\d{4,8}$/.test(pv)){ $('#e-pin').textContent = 'PIN harus 4–8 angka.'; break; } changePin(pv); break;
     case 'reset': ui.confirmReset = true; refreshAdmin(); break;
     case 'reset-no': ui.confirmReset = false; refreshAdmin(); break;
     case 'reset-yes': db.products = seedProducts(); var keepPin = db.settings.pin; db.settings = Object.assign({}, DEFAULT_SETTINGS, {pin:keepPin}); db.cart = []; ui.confirmReset = false; save('products'); save('settings'); save('cart'); calc.sulam = db.settings.sulamDefault; renderHeader(); afterSettingsChange(); afterCatalogChange(); toast('Data contoh dikembalikan'); break;
-    case 'ord-del': db.orders = db.orders.filter(function(o){ return o.id !== id; }); save('orders'); refreshAdmin(); break;
+    case 'ord-del':
+      if(net.online){ ui.remoteOrders = (ui.remoteOrders || []).filter(function(o){ return o.id !== id; }); api({action:'order-del', pin:net.pin, id:id}).catch(function(){ toast('Tidak bisa terhubung ke server.'); }); }
+      else { db.orders = db.orders.filter(function(o){ return o.id !== id; }); save('orders'); }
+      refreshAdmin(); break;
+    case 'orders-reload': loadOrders().then(function(){ toast('Daftar pesanan dimuat ulang'); }); break;
   }
 });
 
@@ -749,8 +820,8 @@ function collectModal(){
 document.addEventListener('submit', function(e){
   if(e.target.id === 'pinForm'){
     e.preventDefault();
-    if($('#pin').value === String(db.settings.pin)){ ui.adminAuth = true; renderAdmin(); }
-    else { $('#pinErr').textContent = 'PIN tidak cocok. Coba lagi.'; $('#pin').value = ''; $('#pin').focus(); }
+    adminLogin($('#pin').value);
+    
   } else if(e.target.id === 'pForm'){ e.preventDefault(); saveEdit(); }
 });
 
@@ -789,10 +860,15 @@ document.addEventListener('change', function(e){
     save('settings'); afterSettingsChange(); toast('Tersimpan');
   }
   else if(t.hasAttribute('data-os')){
-    var o = db.orders.filter(function(x){ return x.id === t.getAttribute('data-os'); })[0]; if(o){ o.status = t.value; save('orders'); toast('Status diperbarui'); }
+    var oid = t.getAttribute('data-os'), o = orderList().filter(function(x){ return x.id === oid; })[0];
+    if(o){
+      o.status = t.value;
+      if(net.online){ api({action:'order-status', pin:net.pin, id:oid, status:t.value}).then(function(j){ toast(j.ok ? 'Status diperbarui' : 'Gagal memperbarui status'); }).catch(function(){ toast('Tidak bisa terhubung ke server.'); }); }
+      else { save('orders'); toast('Status diperbarui'); }
+    }
   }
   else if(t.id === 'logoFile' && t.files && t.files[0]){
-    readFile(t.files[0], 640, 'image/png').then(function(url){
+    readFile(t.files[0], 512, 'image/png').then(function(url){
       db.logo = url; if(!save('logo')) toast('Logo terpasang, tapi penyimpanan browser penuh.'); else toast('Logo diperbarui');
       afterSettingsChange(); refreshAdmin();
     }).catch(function(){ toast('File logo tidak bisa dibaca. Coba PNG atau JPG.'); });
@@ -811,7 +887,22 @@ document.addEventListener('keydown', function(e){
 });
 
 /* ---------- Boot ---------- */
-renderHeader(); renderHero(); renderCalc(); renderCatalog(); renderInfo(); renderFooter();
+function renderAll(){ renderHeader(); renderHero(); renderCalc(); renderCatalog(); renderInfo(); renderFooter(); }
+function sig(){ return JSON.stringify([db.products, db.settings, db.logo]); }
+var lastSig = '';
+$('#hero').innerHTML = '<div class="wrap" style="padding-block:80px"><p class="muted">Memuat toko…</p></div>';
+withTimeout(api(), 6000).then(function(j){
+  if(j && j.status === 200){ net.online = true; net.initialized = !!j.initialized; if(j.initialized) applyRemote(j); }
+}).catch(function(){}).then(function(){ calc.sulam = db.settings.sulamDefault; renderAll(); lastSig = sig(); });
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState !== 'visible' || !net.online || ui.adminOpen || ui.edit) return;
+  api().then(function(j){
+    if(j && j.status === 200 && j.initialized){
+      applyRemote(j); var n = sig();
+      if(n !== lastSig){ lastSig = n; renderAll(); if(ui.cartOpen) renderCart(); }
+    }
+  }).catch(function(){});
+});
 })();
 </script>
 </body>
